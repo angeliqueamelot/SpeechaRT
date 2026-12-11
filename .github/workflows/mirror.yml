@@ -1,0 +1,15 @@
+name: Mirror to GitLab
+on:
+  push:
+    branches: [main, dev]
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push to GitLab
+        run: |
+          git remote add gitlab "https://gitlab-ci-token:${{ secrets.GITLAB_TOKEN }}@gitlab.com/VuissozPierreAndre/SpeechaRT.git"
+          git push gitlab --all --force
