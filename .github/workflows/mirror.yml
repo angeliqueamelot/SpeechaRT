@@ -11,5 +11,5 @@ jobs:
           fetch-depth: 0
       - name: Push to GitLab
         run: |
-          git remote add gitlab "https://gitlab-ci-token:${{ secrets.GITLAB_TOKEN }}@gitlab.com/VuissozPierreAndre/SpeechaRT.git"
+          git remote add gitlab "https://gitlab-ci-token:${{ secrets.GITLAB_TOKEN }}@src.koda.cnrs.fr/angelique.amelot.4/speechart.git"
           git push gitlab --all --force
