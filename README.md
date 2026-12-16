@@ -43,6 +43,11 @@ Conda où MFA est installé :
 python3 -m SpeechaRT
 ```
 
+Sous Windows, double-cliquez sur `Lancer_SpeechaRT.bat`. Le lanceur utilise
+`.venv\Scripts\python.exe` si cet environnement existe, sinon Python 3 installé
+sur le système (`py` ou `python`). Les dépendances de `requirements.txt` doivent
+être installées dans cet environnement.
+
 Depuis le dossier `SpeechaRT`, le module est disponible directement. Sous
 Windows, utilisez le Python de l’environnement MFA ; sous macOS ou Linux, activez
 cet environnement avant de lancer la commande, ou sélectionnez le chemin complet
