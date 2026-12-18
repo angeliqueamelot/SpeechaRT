@@ -22,6 +22,7 @@ import tkinter as tk
 from tkinter import filedialog, simpledialog, ttk
 
 import numpy as np
+import parselmouth
 import soundfile as sf
 
 from .video_player import VideoPlayer, video_associations_path
@@ -58,7 +59,10 @@ SPECTROGRAM_COLOUR_SCALES = ("Linear", "Meter", "dBV^2", "dBV", "Phase")
 SPECTROGRAM_WINDOW_SIZES = tuple(32 << power for power in range(11))
 SPECTROGRAM_WINDOW_OVERLAPS = ("None", "25 %", "50 %", "75 %", "87.5 %", "93.75 %")
 SPECTROGRAM_BIN_DISPLAYS = ("All Bins", "Peak Bins", "Frequencies")
-SPECTROGRAM_FREQUENCY_SCALES = ("Linear", "Log")
+SPECTROGRAM_MAX_FREQUENCY = 8000.0
+SPECTROGRAM_FREQUENCY_SCALES = ("Linear",)
+_WAVEFORM_AMPLITUDE_SCALE = 0.42
+FORMANT_COLORS = ("#e11d48", "#16a34a", "#2563eb")
 
 
 @dataclass(frozen=True)
@@ -132,8 +136,11 @@ def read_spectrogram_settings(path: str | Path) -> SpectrogramSettings:
     values = data.get("settings")
     if not isinstance(values, dict):
         raise ValueError("Le fichier des options du spectrogramme est invalide.")
+    settings_values = dict(values)
+    if settings_values.get("frequency_scale") == "Log":
+        settings_values["frequency_scale"] = "Linear"
     try:
-        settings = SpectrogramSettings(**values)
+        settings = SpectrogramSettings(**settings_values)
     except TypeError as error:
         raise ValueError(
             "Le fichier des options du spectrogramme est invalide."
@@ -180,9 +187,13 @@ def write_spectrogram_settings(
 
 
 SpectrogramKey = tuple[
-    int, int, int, int, int, SpectrogramSettings, tuple[int, int] | None
+    int, int, int, int, int, int, SpectrogramSettings, tuple[int, int] | None
 ]
 WaveformKey = tuple[int, int, int, int, int]
+FormantKey = tuple[int, int]
+FormantData = tuple[
+    np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray]
+]
 
 
 @dataclass(frozen=True)
@@ -220,12 +231,25 @@ class _AnnotationUndo:
 
 def parse_textgrid(path: str | Path) -> tuple[TextGridTier, ...]:
     """Read Praat's long TextGrid format, including its interval tiers."""
+    return parse_textgrid_content(read_textgrid_content(path))
+
+
+def read_textgrid_content(path: str | Path) -> str:
+    """Read a TextGrid encoded as UTF-8 or UTF-16 with a byte-order mark."""
     try:
-        content = Path(path).expanduser().read_text(encoding="utf-8-sig")
+        raw_content = Path(path).expanduser().read_bytes()
     except (OSError, UnicodeError) as error:
         raise ValueError(f"Impossible de lire le TextGrid : {error}") from error
 
-    return parse_textgrid_content(content)
+    encoding = (
+        "utf-16"
+        if raw_content.startswith((b"\xff\xfe", b"\xfe\xff"))
+        else "utf-8-sig"
+    )
+    try:
+        return raw_content.decode(encoding)
+    except UnicodeError as error:
+        raise ValueError(f"Impossible de lire le TextGrid : {error}") from error
 
 
 def parse_textgrid_content(content: str) -> tuple[TextGridTier, ...]:
@@ -1446,7 +1470,7 @@ def waveform_ppm(
     )
     gain = min(1.0 / peak, 8.0)
     center = height // 2
-    amplitude = height * 0.42
+    amplitude = height * _WAVEFORM_AMPLITUDE_SCALE
     upper_rows = np.clip(
         np.ceil(center - highs * amplitude * gain), 0, height - 1
     ).astype(np.intp)
@@ -1468,6 +1492,58 @@ def waveform_ppm(
     image[signal_mask] = foreground
     header = f"P6\n{width} {height}\n255\n".encode("ascii")
     return header + image.tobytes()
+
+
+def estimate_formants(
+    samples: np.ndarray, sample_rate: int
+) -> FormantData:
+    """Estimate F1, F2, and F3 tracks with Praat's Burg algorithm."""
+    if sample_rate <= 0 or samples.size == 0:
+        raise ValueError("Impossible de calculer les formants de cet audio.")
+    if samples.ndim == 2:
+        channel_energy = np.mean(np.square(samples, dtype=np.float64), axis=0)
+        mono_samples = samples[:, int(np.argmax(channel_energy))]
+    elif samples.ndim == 1:
+        mono_samples = samples
+    else:
+        raise ValueError("Le format audio ne permet pas le calcul des formants.")
+
+    mono_samples = np.ascontiguousarray(mono_samples, dtype=np.float64)
+    maximum_formant = min(5500.0, sample_rate * 0.49)
+    try:
+        sound = parselmouth.Sound(
+            mono_samples, sampling_frequency=sample_rate
+        )
+        formants = sound.to_formant_burg(
+            time_step=0.01,
+            max_number_of_formants=5,
+            maximum_formant=maximum_formant,
+            window_length=0.025,
+            pre_emphasis_from=50.0,
+        )
+    except (parselmouth.PraatError, ValueError) as error:
+        raise ValueError(f"Calcul des formants impossible : {error}") from error
+
+    if formants.n_frames == 0:
+        raise ValueError("Aucun formant n’a pu être calculé pour cet audio.")
+    times = np.fromiter(
+        (
+            formants.get_time_from_frame_number(frame)
+            for frame in range(1, formants.n_frames + 1)
+        ),
+        dtype=np.float64,
+        count=formants.n_frames,
+    )
+    tracks = np.full((3, formants.n_frames), np.nan, dtype=np.float64)
+    for frame_index, time in enumerate(times):
+        for formant_number in range(1, 4):
+            frequency = formants.get_value_at_time(
+                formant_number, float(time)
+            )
+            if frequency is not None and math.isfinite(frequency):
+                tracks[formant_number - 1, frame_index] = frequency
+
+    return times, (tracks[0], tracks[1], tracks[2])
 
 
 def selection_zoom_scale(
@@ -1634,26 +1710,20 @@ def spectrogram_ppm(
                 populated_positions,
                 pixel_magnitudes[pixel_has_frames, bin_index],
             )
-    min_bin = 1
-    max_bin = min(
-        fft_size // 2,
-        int(5000.0 * fft_size / sample_rate + 0.001),
+    frequency_edges = np.linspace(
+        SPECTROGRAM_MAX_FREQUENCY, 0.0, height + 1
     )
-    max_bin = max(min_bin, max_bin)
-    min_frequency = min_bin * sample_rate / fft_size
-    max_frequency = max_bin * sample_rate / fft_size
-    if settings.frequency_scale == "Log":
-        frequency_edges = np.geomspace(
-            min_frequency, max_frequency, height + 1
-        )[::-1]
-    else:
-        frequency_edges = np.linspace(
-            max_frequency, min_frequency, height + 1
-        )
     frequency_bin_edges = frequency_edges * fft_size / sample_rate
+    frequency_rows_above_nyquist = (
+        np.minimum(frequency_bin_edges[:-1], frequency_bin_edges[1:])
+        >= frequency_count
+    )
     frequency_positions = (
         frequency_bin_edges[:-1] + frequency_bin_edges[1:]
     ) / 2
+    frequency_positions = np.clip(
+        frequency_positions, 0, frequency_count - 1
+    )
     lower_bins = np.floor(frequency_positions).astype(np.intp)
     upper_bins = np.ceil(frequency_positions).astype(np.intp)
     frequency_fraction = (frequency_positions - lower_bins)[:, np.newaxis]
@@ -1664,6 +1734,9 @@ def spectrogram_ppm(
     for row_index, (first_edge, second_edge) in enumerate(
         zip(frequency_bin_edges, frequency_bin_edges[1:])
     ):
+        if frequency_rows_above_nyquist[row_index]:
+            image_magnitude[row_index] = 0.0
+            continue
         if abs(first_edge - second_edge) < 1:
             continue
         first_bin = max(0, int(math.floor(min(first_edge, second_edge) + 0.001)))
@@ -1745,6 +1818,7 @@ def spectrogram_ppm(
         if settings.threshold_db > -80:
             threshold = 10 ** (settings.threshold_db / 20)
             intensity = np.where(normalized < threshold, 0.0, intensity)
+    intensity[frequency_rows_above_nyquist] = 0.0
     palette = _spectrogram_palette(settings.colour_map, settings.colour_rotation)
     if settings.grayscale and settings.colour_map not in {
         "Black on White",
@@ -1867,6 +1941,10 @@ class AudioVisualizer(ttk.Frame):
         self._spectrogram_key: SpectrogramKey | None = None
         self._spectrogram_requested_key: SpectrogramKey | None = None
         self._spectrogram_pending_key: SpectrogramKey | None = None
+        self._formants_visible = tk.BooleanVar(value=False)
+        self._formant_key: FormantKey | None = None
+        self._formant_data: FormantData | None = None
+        self._formant_pending_key: FormantKey | None = None
         self._autoscale_visible_area: tuple[int, int] | None = None
         self._visible_render_area: tuple[int, int] | None = None
         self._visible_redraw_pending = False
@@ -1925,6 +2003,12 @@ class AudioVisualizer(ttk.Frame):
             text="Spectrogram Options…",
             command=self._open_spectrogram_options,
             style="Visualizer.TButton",
+        ).pack(side="left", padx=(5, 0))
+        ttk.Checkbutton(
+            toolbar,
+            text="Formants F1–F3",
+            variable=self._formants_visible,
+            command=self._on_formants_toggled,
         ).pack(side="left", padx=(5, 0))
         ttk.Button(
             toolbar,
@@ -2078,8 +2162,8 @@ class AudioVisualizer(ttk.Frame):
         self._annotation_format = "textgrid"
         self._textgrid_source = None
         try:
-            self.tiers = parse_textgrid(self.annotation_path)
-            self._textgrid_source = self.annotation_path.read_text(encoding="utf-8-sig")
+            self._textgrid_source = read_textgrid_content(self.annotation_path)
+            self.tiers = parse_textgrid_content(self._textgrid_source)
         except ValueError as error:
             self._status.set(str(error))
             self._redraw()
@@ -2144,6 +2228,15 @@ class AudioVisualizer(ttk.Frame):
             max(self.scale * factor, self.fit_scale * 0.5),
             self.fit_scale * self.MAX_ZOOM_MULTIPLIER,
         )
+        self._redraw()
+
+    def _on_formants_toggled(self) -> None:
+        if self._formants_visible.get():
+            if self.samples is None or self.sample_rate <= 0:
+                self._formants_visible.set(False)
+                self._status.set("Ouvrez un fichier audio avant d’afficher les formants.")
+                return
+            self._status.set("Calcul des formants F1–F3…")
         self._redraw()
 
     def _toggle_playback(self) -> None:
@@ -2477,6 +2570,29 @@ class AudioVisualizer(ttk.Frame):
                 self._status.set(f"Spectrogramme indisponible : {error_message}")
             else:
                 self._redraw()
+        elif kind == "formants":
+            key, formant_data = payload
+            if self._formant_pending_key == key:
+                self._formant_pending_key = None
+            if key == (id(self.samples), self.sample_rate):
+                self._formant_key = key
+                self._formant_data = formant_data
+                if self._formants_visible.get():
+                    self._status.set(
+                        "Formants affichés : F1 rouge, F2 vert, F3 bleu."
+                    )
+            self._redraw()
+        elif kind == "formants_error":
+            key, error_message = payload
+            if self._formant_pending_key == key:
+                self._formant_pending_key = None
+            if (
+                key == (id(self.samples), self.sample_rate)
+                and self._formants_visible.get()
+            ):
+                self._formants_visible.set(False)
+                self._status.set(f"Calcul des formants impossible : {error_message}")
+            self._redraw()
         elif kind == "error":
             self._status.set(str(payload))
         self.after(100, self._poll_events)
@@ -2514,6 +2630,7 @@ class AudioVisualizer(ttk.Frame):
         self._draw_waveform(track_width)
         self._draw_tiers(track_width, tier_top)
         self._draw_spectrogram(track_width, spectrogram_top)
+        self._draw_formants(track_width, spectrogram_top)
         self._draw_grid(track_width)
         self._draw_selection(content_height, track_width)
         self._draw_cursor(content_height)
@@ -2649,7 +2766,7 @@ class AudioVisualizer(ttk.Frame):
             fill="#f8fafc", outline="#d1d5db",
         )
         canvas.create_text(
-            12, top + self.WAVEFORM_HEIGHT // 2,
+            12, top + 12,
             anchor="w", text="Forme d’onde", fill="#4b5563",
         )
         if self.samples is None:
@@ -2658,6 +2775,7 @@ class AudioVisualizer(ttk.Frame):
                 top + self.WAVEFORM_HEIGHT, fill="#fbfcff", outline="#d1d5db",
             )
             return
+        self._draw_waveform_amplitude_scale(top)
         canvas.create_rectangle(
             self.LEFT_MARGIN, top, self.LEFT_MARGIN + track_width,
             top + self.WAVEFORM_HEIGHT, fill="#fbfcff", outline="#d1d5db",
@@ -2710,6 +2828,31 @@ class AudioVisualizer(ttk.Frame):
             canvas.create_rectangle(
                 self.LEFT_MARGIN, top, self.LEFT_MARGIN + track_width,
                 top + self.WAVEFORM_HEIGHT, fill="", outline="#d1d5db",
+            )
+
+    def _draw_waveform_amplitude_scale(self, top: int) -> None:
+        center = self.WAVEFORM_HEIGHT // 2
+        amplitude = self.WAVEFORM_HEIGHT * _WAVEFORM_AMPLITUDE_SCALE
+        for label, offset in (
+            ("1", -amplitude),
+            ("0", 0.0),
+            ("-1", amplitude),
+        ):
+            y = top + center + offset
+            self.canvas.create_text(
+                self.LEFT_MARGIN - 8,
+                y,
+                anchor="e",
+                text=label,
+                fill="#4b5563",
+                font=("TkDefaultFont", 8),
+            )
+            self.canvas.create_line(
+                self.LEFT_MARGIN - 4,
+                y,
+                self.LEFT_MARGIN,
+                y,
+                fill="#9ca3af",
             )
 
     def _draw_tiers(self, track_width: int, tier_top: int) -> None:
@@ -3107,8 +3250,8 @@ class AudioVisualizer(ttk.Frame):
                 self.before_annotation_edit()
             _atomic_write_bytes(record.path, record.content)
             if self._annotation_format == "textgrid":
-                tiers = parse_textgrid(record.path)
-                textgrid_source = record.path.read_text(encoding="utf-8-sig")
+                textgrid_source = read_textgrid_content(record.path)
+                tiers = parse_textgrid_content(textgrid_source)
             else:
                 tiers = parse_trs(record.path)
                 textgrid_source = None
@@ -3912,9 +4055,10 @@ class AudioVisualizer(ttk.Frame):
             fill="#f3f4f6", outline="#d1d5db",
         )
         canvas.create_text(
-            12, top + self.SPECTROGRAM_HEIGHT / 2,
+            12, top + 12,
             anchor="w", text="Spectrogramme", fill="#4b5563",
         )
+        self._draw_spectrogram_frequency_scale(top)
         canvas.create_rectangle(
             self.LEFT_MARGIN, top, self.LEFT_MARGIN + track_width,
             top + self.SPECTROGRAM_HEIGHT, fill="#f7f7f7", outline="#cbd5e1",
@@ -3950,6 +4094,7 @@ class AudioVisualizer(ttk.Frame):
             id(self.samples),
             start_pixel,
             end_pixel,
+            track_width,
             image_height,
             self.sample_rate,
             self.spectrogram_settings,
@@ -3985,6 +4130,132 @@ class AudioVisualizer(ttk.Frame):
                 self._events.put(("spectrogram", (key, ppm)))
 
             threading.Thread(target=render, daemon=True).start()
+
+    def _draw_formants(self, track_width: int, top: int) -> None:
+        if (
+            not self._formants_visible.get()
+            or self.samples is None
+            or self.sample_rate <= 0
+        ):
+            return
+
+        key = (id(self.samples), self.sample_rate)
+        if self._formant_key != key or self._formant_data is None:
+            if self._formant_pending_key != key:
+                self._request_formants(key)
+            return
+
+        visible_range = self._visible_track_range(track_width)
+        if visible_range is None:
+            return
+        start_time = visible_range[0] / self.scale
+        end_time = visible_range[1] / self.scale
+        times, tracks = self._formant_data
+        first_frame = max(0, int(np.searchsorted(times, start_time)) - 1)
+        last_frame = min(
+            len(times),
+            int(np.searchsorted(times, end_time, side="right")) + 1,
+        )
+        visible_times = times[first_frame:last_frame]
+        for formant_number, (frequencies, color) in enumerate(
+            zip(tracks, FORMANT_COLORS), start=1
+        ):
+            visible_frequencies = frequencies[first_frame:last_frame]
+            valid_indices = np.flatnonzero(
+                np.isfinite(visible_frequencies)
+                & (visible_frequencies > 0)
+                & (visible_frequencies <= SPECTROGRAM_MAX_FREQUENCY)
+            )
+            segments = np.split(
+                valid_indices,
+                np.flatnonzero(np.diff(valid_indices) > 1) + 1,
+            )
+            for segment in segments:
+                if segment.size == 0:
+                    continue
+                x_positions = (
+                    self.LEFT_MARGIN
+                    + visible_times[segment] * self.scale
+                )
+                y_positions = top + (
+                    1
+                    - visible_frequencies[segment]
+                    / SPECTROGRAM_MAX_FREQUENCY
+                ) * self.SPECTROGRAM_HEIGHT
+                coordinates = np.column_stack(
+                    (x_positions, y_positions)
+                ).ravel()
+                tags = ("formants", f"formant-F{formant_number}")
+                if segment.size == 1:
+                    x, y = coordinates
+                    self.canvas.create_oval(
+                        x - 1.5,
+                        y - 1.5,
+                        x + 1.5,
+                        y + 1.5,
+                        fill=color,
+                        outline=color,
+                        tags=tags,
+                    )
+                else:
+                    self.canvas.create_line(
+                        *coordinates,
+                        fill=color,
+                        width=2,
+                        tags=tags,
+                    )
+
+    def _request_formants(self, key: FormantKey) -> None:
+        if self.samples is None:
+            return
+        samples = self.samples
+        sample_rate = self.sample_rate
+        self._formant_pending_key = key
+
+        def calculate() -> None:
+            try:
+                formant_data = estimate_formants(samples, sample_rate)
+            except ValueError as error:
+                self._events.put(("formants_error", (key, str(error))))
+                return
+            self._events.put(("formants", (key, formant_data)))
+
+        threading.Thread(target=calculate, daemon=True).start()
+
+    def _draw_spectrogram_frequency_scale(self, top: int) -> None:
+        if self.sample_rate <= 0:
+            return
+
+        frequencies = np.linspace(SPECTROGRAM_MAX_FREQUENCY, 0.0, 5)
+        positions = (
+            (SPECTROGRAM_MAX_FREQUENCY - frequencies)
+            / SPECTROGRAM_MAX_FREQUENCY
+            * self.SPECTROGRAM_HEIGHT
+        )
+
+        for frequency, position in zip(frequencies, positions):
+            if frequency >= 100:
+                frequency_label = f"{frequency:.0f} Hz"
+            elif frequency >= 1:
+                frequency_label = f"{frequency:.1f} Hz"
+            else:
+                frequency_label = f"{frequency:.2g} Hz"
+            y = top + float(position)
+            self.canvas.create_text(
+                self.LEFT_MARGIN - 8,
+                y,
+                anchor="e",
+                text=frequency_label,
+                fill="#4b5563",
+                font=("TkDefaultFont", 8),
+            )
+            self.canvas.create_line(
+                self.LEFT_MARGIN - 4,
+                y,
+                self.LEFT_MARGIN,
+                y,
+                fill="#9ca3af",
+            )
 
     def _visible_spectrogram_area(self, track_width: int) -> tuple[int, int]:
         canvas_width = max(1, self.canvas.winfo_width())
@@ -4046,7 +4317,6 @@ class AudioVisualizer(ttk.Frame):
                 value=SPECTROGRAM_WINDOW_OVERLAPS[settings.window_hop_level]
             ),
             "bin_display": tk.StringVar(value=settings.bin_display),
-            "frequency_scale": tk.StringVar(value=settings.frequency_scale),
             "normalize_columns": tk.BooleanVar(value=settings.normalize_columns),
             "normalize_visible_area": tk.BooleanVar(
                 value=settings.normalize_visible_area
@@ -4135,13 +4405,9 @@ class AudioVisualizer(ttk.Frame):
         add_choice(
             bins_group, 0, "Affichage", "bin_display", SPECTROGRAM_BIN_DISPLAYS
         )
-        add_choice(
-            bins_group,
-            1,
-            "Échelle fréquentielle",
-            "frequency_scale",
-            SPECTROGRAM_FREQUENCY_SCALES,
-        )
+        ttk.Label(
+            bins_group, text="Échelle fréquentielle : 0–8 000 Hz"
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=3)
 
         display_group = add_group("Affichage", 4)
         ttk.Checkbutton(
@@ -4174,7 +4440,6 @@ class AudioVisualizer(ttk.Frame):
                         str(variables["window_hop_level"].get())
                     ),
                     bin_display=str(variables["bin_display"].get()),
-                    frequency_scale=str(variables["frequency_scale"].get()),
                     normalize_columns=bool(variables["normalize_columns"].get()),
                     normalize_visible_area=bool(
                         variables["normalize_visible_area"].get()

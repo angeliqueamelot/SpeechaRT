@@ -17,6 +17,7 @@ from SpeechaRT.visualization import (
     add_trs_turn,
     clear_tier_interval,
     clear_trs_interval,
+    estimate_formants,
     merge_tier_intervals,
     move_tier_boundary,
     move_trs_boundary,
@@ -117,7 +118,6 @@ class VisualizationDataTests(unittest.TestCase):
             window_size=512,
             window_hop_level=3,
             bin_display="Peak Bins",
-            frequency_scale="Log",
             normalize_columns=True,
             normalize_visible_area=False,
             grayscale=False,
@@ -132,6 +132,18 @@ class VisualizationDataTests(unittest.TestCase):
             write_spectrogram_settings(path, settings)
 
             self.assertEqual(read_spectrogram_settings(path), settings)
+
+    def test_spectrogram_settings_migrate_legacy_log_scale(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spectrogram-settings.json"
+            path.write_text(
+                '{"version": 1, "settings": {"frequency_scale": "Log"}}',
+                encoding="utf-8",
+            )
+
+            settings = read_spectrogram_settings(path)
+
+        self.assertEqual(settings.frequency_scale, "Linear")
 
     def test_spectrogram_settings_reject_invalid_saved_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -172,6 +184,26 @@ class VisualizationDataTests(unittest.TestCase):
         self.assertEqual(tiers[0].intervals[0].text, "Bonjour")
         self.assertEqual(tiers[0].intervals[1].text, 'l"été')
         self.assertAlmostEqual(tiers[0].intervals[1].start, 0.4)
+
+    def test_loads_utf16_big_endian_textgrid_with_bom(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sample.TextGrid"
+            path.write_bytes(b"\xfe\xff" + LONG_TEXTGRID.encode("utf-16-be"))
+            visualizer = AudioVisualizer.__new__(AudioVisualizer)
+            visualizer._undo_stack = []
+            visualizer.tiers = ()
+            visualizer._visible_tier_indices = set()
+            visualizer._linked_tier_indices = set()
+            visualizer._selected_annotation = None
+            visualizer._extended_boundary = None
+            visualizer._update_tool_buttons = Mock()
+            visualizer._status = Mock()
+            visualizer._redraw = Mock()
+
+            AudioVisualizer.load_textgrid(visualizer, path)
+
+        self.assertEqual([tier.name for tier in visualizer.tiers], ["words", "phones"])
+        self.assertIn("2 tier(s) chargé(s)", visualizer._status.set.call_args.args[0])
 
     def test_rejects_textgrid_without_interval_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -993,6 +1025,75 @@ class VisualizationDataTests(unittest.TestCase):
         self.assertTrue(np.any(np.all(pixels == (52, 58, 104), axis=2)))
         np.testing.assert_array_equal(pixels[5, 0], (170, 177, 187))
 
+    def test_waveform_amplitude_scale_shows_plus_and_minus_one(self) -> None:
+        visualizer = AudioVisualizer.__new__(AudioVisualizer)
+        visualizer.canvas = Mock()
+
+        AudioVisualizer._draw_waveform_amplitude_scale(
+            visualizer, top=AudioVisualizer.AXIS_HEIGHT
+        )
+
+        labels = [
+            call.kwargs["text"]
+            for call in visualizer.canvas.create_text.call_args_list
+        ]
+        positions = [
+            call.args[1]
+            for call in visualizer.canvas.create_text.call_args_list
+        ]
+        self.assertEqual(labels, ["1", "0", "-1"])
+        np.testing.assert_allclose(
+            positions,
+            [39.2, 98.0, 156.8],
+        )
+
+    def test_estimate_formants_returns_f1_f2_and_f3_tracks(self) -> None:
+        sample_rate = 16000
+        time = np.arange(sample_rate // 2, dtype=np.float64) / sample_rate
+        samples = (
+            0.4 * np.sin(2 * np.pi * 500 * time)
+            + 0.3 * np.sin(2 * np.pi * 1500 * time)
+            + 0.2 * np.sin(2 * np.pi * 2500 * time)
+        )
+
+        times, tracks = estimate_formants(samples, sample_rate)
+
+        self.assertEqual(len(tracks), 3)
+        self.assertGreater(len(times), 0)
+        self.assertTrue(all(track.shape == times.shape for track in tracks))
+        self.assertTrue(all(np.any(np.isfinite(track)) for track in tracks))
+
+    def test_draw_formants_overlays_tracks_at_frequency_positions(self) -> None:
+        visualizer = AudioVisualizer.__new__(AudioVisualizer)
+        visualizer.canvas = Mock()
+        visualizer.samples = np.zeros(3, dtype=np.float32)
+        visualizer.sample_rate = 100
+        visualizer._formants_visible = Mock()
+        visualizer._formants_visible.get.return_value = True
+        visualizer._formant_key = (id(visualizer.samples), 100)
+        visualizer._formant_data = (
+            np.array([0.0, 0.01, 0.02]),
+            (
+                np.array([500.0, 500.0, 500.0]),
+                np.array([1500.0, 1500.0, 1500.0]),
+                np.array([2500.0, 2500.0, 2500.0]),
+            ),
+        )
+        visualizer._visible_track_range = Mock(return_value=(0, 2))
+        visualizer.scale = 100.0
+
+        AudioVisualizer._draw_formants(
+            visualizer, track_width=100, top=300
+        )
+
+        self.assertEqual(visualizer.canvas.create_line.call_count, 3)
+        first_track = visualizer.canvas.create_line.call_args_list[0]
+        self.assertEqual(
+            first_track.args[:6],
+            (116.0, 515.625, 117.0, 515.625, 118.0, 515.625),
+        )
+        self.assertEqual(first_track.kwargs["tags"], ("formants", "formant-F1"))
+
     def test_waveform_render_only_processes_the_visible_samples(self) -> None:
         visualizer = AudioVisualizer.__new__(AudioVisualizer)
         visualizer.canvas = Mock()
@@ -1051,6 +1152,89 @@ class VisualizationDataTests(unittest.TestCase):
         ))
         self.assertEqual(render.call_args.args[4], visualizer.spectrogram_settings)
         self.assertEqual(render.call_args.args[5:], ((0, 100), (284, 384)))
+
+    def test_spectrogram_cache_refreshes_when_zoom_changes_track_width(self) -> None:
+        visualizer = AudioVisualizer.__new__(AudioVisualizer)
+        visualizer.canvas = Mock()
+        visualizer.canvas.winfo_width.return_value = 1116
+        visualizer.canvas.canvasx.side_effect = lambda value: value
+        visualizer.samples = np.zeros(10000, dtype=np.float32)
+        visualizer.sample_rate = 16000
+        visualizer.spectrogram_settings = SpectrogramSettings()
+        visualizer._spectrogram_key = None
+        visualizer._spectrogram_image = None
+        visualizer._spectrogram_requested_key = None
+        visualizer._spectrogram_pending_key = None
+        visualizer._autoscale_visible_area = None
+        visualizer._events = Mock()
+
+        class ImmediateThread:
+            def __init__(self, target, daemon):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with (
+            patch(
+                "SpeechaRT.visualization.spectrogram_ppm",
+                return_value=b"ppm",
+            ) as render,
+            patch("SpeechaRT.visualization.threading.Thread", ImmediateThread),
+        ):
+            AudioVisualizer._draw_spectrogram(
+                visualizer, track_width=1000, top=300
+            )
+            visualizer._spectrogram_key = visualizer._spectrogram_requested_key
+            visualizer._spectrogram_image = Mock()
+            visualizer._spectrogram_pending_key = None
+            AudioVisualizer._draw_spectrogram(
+                visualizer, track_width=1250, top=300
+            )
+
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual(render.call_args_list[0].args[6], (0, 10000))
+        self.assertEqual(render.call_args_list[1].args[6], (0, 8000))
+
+    def test_spectrogram_displays_a_fixed_frequency_scale_from_zero_to_8000_hz(
+        self,
+    ) -> None:
+        visualizer = AudioVisualizer.__new__(AudioVisualizer)
+        visualizer.canvas = Mock()
+        visualizer.samples = None
+        visualizer.sample_rate = 16000
+        visualizer.spectrogram_settings = SpectrogramSettings()
+
+        AudioVisualizer._draw_spectrogram(
+            visualizer, track_width=1000, top=300
+        )
+
+        text_labels = [
+            call.kwargs["text"]
+            for call in visualizer.canvas.create_text.call_args_list
+        ]
+        frequency_labels = [
+            label for label in text_labels if label.endswith(" Hz")
+        ]
+        self.assertEqual(len(frequency_labels), 5)
+        self.assertEqual(text_labels, ["Spectrogramme", *frequency_labels])
+        self.assertEqual(
+            frequency_labels,
+            ["8000 Hz", "6000 Hz", "4000 Hz", "2000 Hz", "0 Hz"],
+        )
+        y_positions = [
+            call.args[1]
+            for call in visualizer.canvas.create_text.call_args_list
+            if call.kwargs.get("text", "").endswith(" Hz")
+        ]
+        self.assertEqual(y_positions[0], 300)
+        self.assertEqual(
+            y_positions[2],
+            300 + AudioVisualizer.SPECTROGRAM_HEIGHT / 2,
+        )
+        self.assertEqual(
+            y_positions[-1], 300 + AudioVisualizer.SPECTROGRAM_HEIGHT
+        )
 
     def test_zoom_button_allows_up_to_one_hundred_times_fit_scale(self) -> None:
         visualizer = AudioVisualizer.__new__(AudioVisualizer)
@@ -2199,7 +2383,7 @@ class VisualizationDataTests(unittest.TestCase):
         expected_row = b"\x00" + bytes((95, 125, 235, 64)) * 3
         self.assertEqual(scanlines, expected_row * 2)
 
-    def test_spectrogram_uses_praaline_grayscale_and_phonetic_frequency_range(self) -> None:
+    def test_spectrogram_uses_praaline_grayscale_and_fixed_frequency_range(self) -> None:
         sample_rate = 8000
         time = np.arange(sample_rate, dtype=np.float32) / sample_rate
         samples = np.sin(2 * np.pi * 440 * time)
@@ -2230,9 +2414,22 @@ class VisualizationDataTests(unittest.TestCase):
         pixels = np.frombuffer(image.split(b"\n", 3)[3], dtype=np.uint8).reshape(
             128, 32, 3
         )
-        transient_row = round((1 - 1200 / 4000) * 127)
+        transient_row = round((1 - 1200 / 8000) * 127)
         transient_band = pixels[transient_row - 2:transient_row + 3, :, 0]
         self.assertLess(float(np.mean(transient_band[:, 16])), float(np.mean(transient_band[:, 8])))
+
+    def test_spectrogram_preserves_content_near_8000_hz(self) -> None:
+        sample_rate = 16000
+        time = np.arange(sample_rate, dtype=np.float32) / sample_rate
+        samples = np.sin(2 * np.pi * 6000 * time)
+
+        image = spectrogram_ppm(samples, sample_rate, 32, 64)
+
+        pixels = np.frombuffer(image.split(b"\n", 3)[3], dtype=np.uint8).reshape(
+            64, 32, 3
+        )
+        darkest_row = int(np.argmin(np.mean(pixels[:, :, 0], axis=1)))
+        self.assertIn(darkest_row, (15, 16))
 
     def test_spectrogram_keeps_transients_between_frames_in_long_recordings(self) -> None:
         sample_rate = 16000
@@ -2336,7 +2533,7 @@ class VisualizationDataTests(unittest.TestCase):
         )
         self.assertTrue(visualizer._visible_redraw_pending)
 
-    def test_spectrogram_options_change_palette_window_and_frequency_scale(self) -> None:
+    def test_spectrogram_options_change_palette_window_and_colour_scale(self) -> None:
         sample_rate = 16000
         time = np.arange(sample_rate, dtype=np.float32) / sample_rate
         samples = (
@@ -2361,13 +2558,6 @@ class VisualizationDataTests(unittest.TestCase):
             64,
             SpectrogramSettings(window_size=512),
         )
-        logarithmic = spectrogram_ppm(
-            samples,
-            sample_rate,
-            48,
-            64,
-            SpectrogramSettings(frequency_scale="Log"),
-        )
         phase = spectrogram_ppm(
             samples,
             sample_rate,
@@ -2378,7 +2568,6 @@ class VisualizationDataTests(unittest.TestCase):
 
         self.assertNotEqual(baseline, colour)
         self.assertNotEqual(baseline, larger_window)
-        self.assertNotEqual(baseline, logarithmic)
         self.assertNotEqual(baseline, phase)
 
     def test_spectrogram_grayscale_option_converts_colour_palettes(self) -> None:

@@ -54,6 +54,7 @@ from .visualization import (
     AudioVisualizer,
     TextGridTier,
     parse_textgrid_content,
+    read_textgrid_content,
     save_textgrid,
 )
 
@@ -1384,7 +1385,7 @@ class PraalineSimpleApp:
         maximum_onset_consonants: int,
     ) -> None:
         try:
-            source_text = annotation_path.read_text(encoding="utf-8-sig")
+            source_text = read_textgrid_content(annotation_path)
             source_tiers = parse_textgrid_content(source_text)
             result = segment_cv_and_syllables(
                 source_tiers,
@@ -1416,7 +1417,7 @@ class PraalineSimpleApp:
             return
 
         try:
-            current_source = annotation_path.read_text(encoding="utf-8-sig")
+            current_source = read_textgrid_content(annotation_path)
             if current_source != source_text:
                 raise ValueError(
                     "Le TextGrid a été modifié pendant le calcul. Aucun résultat n’a "
