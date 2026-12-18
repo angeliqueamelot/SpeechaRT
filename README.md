@@ -36,22 +36,20 @@ Ligne à ajouter dans l'environnement Mac
 
 ## Lancer l’application
 
-Utilisez un Python avec Tkinter et indiquez l’exécutable `mfa` de l’environnement
-Conda où MFA est installé :
+Depuis le dossier parent de `SpeechaRT`, lancez le module avec Python 3. Sous
+Windows :
 
-```sh
-python3 -m SpeechaRT
+```powershell
+python -m SpeechaRT
 ```
 
-Sous Windows, double-cliquez sur `Lancer_SpeechaRT.bat`. Le lanceur utilise
-`.venv\Scripts\python.exe` si cet environnement existe, sinon Python 3 installé
-sur le système (`py` ou `python`). Les dépendances de `requirements.txt` doivent
-être installées dans cet environnement.
+Sous macOS/Linux, utilisez `python3 -m SpeechaRT`. Si les dépendances ne sont
+pas encore installées, exécutez `python -m pip install -r .\SpeechaRT\requirements.txt`
+sous Windows ou `python3 -m pip install -r ./SpeechaRT/requirements.txt` sous
+macOS/Linux. Le Python utilisé doit inclure Tkinter.
 
-Depuis le dossier `SpeechaRT`, le module est disponible directement. Sous
-Windows, utilisez le Python de l’environnement MFA ; sous macOS ou Linux, activez
-cet environnement avant de lancer la commande, ou sélectionnez le chemin complet
-de l’exécutable MFA dans l’application.
+Pour les plugins MFA, indiquez l’exécutable `mfa` de l’environnement Conda où MFA
+est installé ; vous pouvez sélectionner son chemin complet dans l’application.
 
 Pour l’alignement MFA, la transcription peut être un fichier texte (`.txt` ou
 `.lab`) ou un fichier Transcriber (`.trs`) ; dans ce dernier cas, le texte des
@@ -144,9 +142,10 @@ dans `.praaline-history` ; les résultats sont chargés dans la visualisation si
 l’enregistrement est toujours affiché. La commande **Plugins > Ouvrir les plugins**
 conduit à cet onglet.
 Les TextGrid Praat au format long affichent les tiers d’intervalles ; la
-sélection temporelle et le zoom permettent d’examiner l’audio. Faites glisser
-la souris sur le signal pour sélectionner une plage, puis appuyez sur **Entrée**
-pour l’agrandir à la largeur de la vue. Les boutons **+** et **−** règlent le
+sélection temporelle et le zoom permettent d’examiner l’audio. La forme d’onde
+est graduée de −1 à 1 avec le zéro au centre. Faites glisser la souris sur le
+signal pour sélectionner une plage, puis appuyez sur **Entrée** pour l’agrandir
+à la largeur de la vue. Les boutons **+** et **−** règlent le
 zoom ; **+** permet d’aller jusqu’à 100 fois l’échelle ajustée. Seule la partie
 visible de la forme d’onde et du spectrogramme est calculée, ce qui réduit le
 travail de rendu lors des forts grossissements. Le bouton **Ajuster** réaffiche
@@ -156,17 +155,20 @@ le clic droit-glissé et la barre de défilement horizontale restent également
 disponibles. Le bouton **Lire la vue** lit la sélection lorsqu’il y en a une,
 sinon la portion temporelle actuellement visible ; il devient **Arrêter** pendant
 la lecture. Le spectrogramme utilise un rendu phonétique en niveaux de gris,
-avec la plage de fréquences limitée à 5 kHz et une fenêtre courte, comme le
-spectrogramme Praaline. Le bouton **Options spectrogramme…** permet de choisir
-la palette, l’échelle, la taille et le recouvrement de la fenêtre, l’affichage
-des bins, l’échelle fréquentielle, la normalisation, le gain, le seuil et la
-rotation des couleurs. Les cases **Normalised**, **Autoscaling** et **Niveau de
-gris** contrôlent la normalisation par colonne, l’adaptation à la zone visible
-et l’affichage monochrome ; les réglages sont appliqués directement, sans
-bouton **Appliquer**. Le calcul du spectrogramme se fait en arrière-plan et la
-forme d’onde est mise en cache pour accélérer les redessinages. Le rendu utilise
-les réglages Praat de Praaline par défaut, dont l’**Autoscaling** de la zone
-visible. La fréquence affichée commence au premier bin FFT, comme dans Praaline.
+sur une plage fixe de 0 à 8 000 Hz en échelle linéaire, avec une fenêtre courte.
+Les fréquences au-dessus de la fréquence de Nyquist de l’enregistrement restent
+vides. Le bouton **Options spectrogramme…** permet de choisir la palette,
+l’échelle, la taille et le recouvrement de la fenêtre, l’affichage des bins, la
+normalisation, le gain, le seuil et la rotation des couleurs. Les cases
+**Normalised**, **Autoscaling** et **Niveau de gris** contrôlent la normalisation
+par colonne, l’adaptation à la zone visible et l’affichage monochrome ; les
+réglages sont appliqués directement, sans bouton **Appliquer**. Le calcul du
+spectrogramme se fait en arrière-plan et la forme d’onde est mise en cache pour
+accélérer les redessinages. Le rendu utilise les réglages Praat de Praaline par
+défaut, dont l’**Autoscaling** de la zone visible.
+La case **Formants F1–F3** calcule les trajectoires avec l’analyse Burg de Praat
+et les superpose au spectrogramme (F1 rouge, F2 vert, F3 bleu), sans modifier les
+annotations.
 Les outils **Sélectionner**, **Effacer**, **Déplacer barre** et
 **Annoter** permettent aussi de corriger les TextGrid et les fichiers TRS.
 Sélectionnez une annotation pour mettre en évidence sa plage. Dans un TRS, un
